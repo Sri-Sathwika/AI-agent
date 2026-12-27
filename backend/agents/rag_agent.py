@@ -1,47 +1,39 @@
+from langchain_core.messages import BaseMessage, SystemMessage, HumanMessage, ToolMessage
+from langgraph.graph import StateGraph, START, END
+from typing import TypedDict, Annotated, Sequence
+from dotenv import load_dotenv
+from operator import add as add_messages
+from langchain_core.tools import tool
+from langchain_google_genai import ChatGoogleGenerativeAI
+from vectorstore.chroma_manager import get_retriever
 print("RAG START")
 
-from typing import TypedDict,Annotated,Sequence
-from langgraph.graph import StateGraph,START,END
-from vectorstore.chroma_manager import get_retriever
 print("AFTER RETRIEVER IMPORT")
-from langchain_google_genai import ChatGoogleGenerativeAI
 print("AFTER FEMINI IMPORT")
-from langchain_core.messages import BaseMessage,SystemMessage,HumanMessage,ToolMessage
-from langchain_core.tools import tool
-from operator import add as add_messages
-from dotenv import load_dotenv
 load_dotenv()
 
-llm=ChatGoogleGenerativeAI(model="gemini-2.5-flash",temperature=0)
+llm = ChatGoogleGenerativeAI(model="gemini-2.5-flash", temperature=0)
 
-@tool
+
+@tool(response_format="content_and_artifact")
 def retriever_tool(query: str):
     """Search uploaded documents and return relevant chunks with sources."""
-    retriever = get_retriever()
 
+    retriever = get_retriever()
     docs = retriever.invoke(query)
 
     if not docs:
-        return {
-            "context": "No relevant information found.",
-            "sources": []
-        }
+        return (
+            "No relevant information found.",
+            {"sources": []}
+        )
 
     sources = []
     chunks = []
 
     for doc in docs:
-
-        source = doc.metadata.get(
-            "source",
-            "Unknown Source"
-        )
-
-        page = doc.metadata.get(
-            "page",
-            0
-        )
-
+        source = doc.metadata.get("source", "Unknown Source")
+        page = doc.metadata.get("page", 0)
         chunk = doc.page_content
 
         chunks.append(
@@ -59,15 +51,16 @@ Page: {page}
             "content": chunk
         })
 
-    return {
-        "context": "\n\n".join(chunks),
-        "sources": sources
-    }
+    return (
+        "\n\n".join(chunks),
+        {"sources": sources}
+    )
 
 
 tools = [retriever_tool]
 
 llm = llm.bind_tools(tools)
+
 
 class AgentState(TypedDict):
     messages: Annotated[Sequence[BaseMessage], add_messages]
@@ -77,7 +70,6 @@ def should_continue(state: AgentState):
     """Check if the last message contains tool calls."""
     result = state['messages'][-1]
     return hasattr(result, 'tool_calls') and len(result.tool_calls) > 0
-
 
 
 system_prompt = """
@@ -109,9 +101,12 @@ Sources:
 - document name (page)
 """
 
-tools_dict = {our_tool.name: our_tool for our_tool in tools} # Creating a dictionary of our tools
+# Creating a dictionary of our tools
+tools_dict = {our_tool.name: our_tool for our_tool in tools}
 
 # LLM Agent
+
+
 def call_llm(state: AgentState) -> AgentState:
     """Function to call the LLM with the current state."""
     messages = list(state['messages'])
@@ -122,10 +117,9 @@ def call_llm(state: AgentState) -> AgentState:
 
 # Retriever Agent
 def take_action(state: AgentState) -> AgentState:
-    """Execute tool calls from the LLM's response."""
+    """Execute tool calls and preserve their structured artifacts."""
 
     tool_calls = state["messages"][-1].tool_calls
-
     results = []
 
     for t in tool_calls:
@@ -136,42 +130,24 @@ def take_action(state: AgentState) -> AgentState:
         )
 
         if t["name"] not in tools_dict:
-
-            result = (
-                "Incorrect Tool Name. "
-                "Please retry with a valid tool."
+            result = ToolMessage(
+                tool_call_id=t["id"],
+                name=t["name"],
+                content="Incorrect Tool Name. Please retry with a valid tool."
             )
 
         else:
+            # Pass the complete tool call, including its ID.
+            # This allows LangChain to preserve the artifact.
+            result = tools_dict[t["name"]].invoke(t)
 
-            result = tools_dict[
-                t["name"]
-            ].invoke(
-                t["args"].get(
-                    "query",
-                    ""
-                )
-            )
+            print(f"Result length: {len(str(result.content))}")
 
-            print(
-                f"Result length: {len(str(result))}"
-            )
+        results.append(result)
 
-        results.append(
-            ToolMessage(
-                tool_call_id=t["id"],
-                name=t["name"],
-                content=str(result)
-            )
-        )
+    print("Tools Execution Complete. Back to the model!")
 
-    print(
-        "Tools Execution Complete. Back to the model!"
-    )
-
-    return {
-        "messages": results
-    }
+    return {"messages": results}
 
 
 graph = StateGraph(AgentState)
@@ -190,6 +166,7 @@ rag_agent = graph.compile()
 
 print("RAG END")
 
+
 def running_agent():
     print("\n=== RAG AGENT===")
 
@@ -198,7 +175,8 @@ def running_agent():
         if user_input.lower() in ['exit', 'quit']:
             break
 
-        messages = [HumanMessage(content=user_input)] # converts back to a HumanMessage type
+        # converts back to a HumanMessage type
+        messages = [HumanMessage(content=user_input)]
 
         result = rag_agent.invoke({"messages": messages})
 
